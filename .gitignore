@@ -1,0 +1,57 @@
+# PlatformIO
+.pio/
+.pioenvs/
+libdeps/
+.cache/
+build/
+output/
+test_results/
+.upload/
+*.pio
+*.elf
+*.bin
+*.hex
+*.map
+*.d
+
+# VS Code workspace and C/C++ index files
+.vscode/
+!.vscode/settings.json
+
+# KiCad generated and temporary files
+*.bak
+*.tmp
+*.log
+*.notes
+*.pro
+*.kicad_pcb-bak
+*.kicad_sch-bak
+*.kicad_prl
+*.kicad_wks
+*.kicad_xml
+*.kicad_wbu
+*-cache.lib
+*-cache.dcm
+fp-info-cache
+sym-lib-table
+fp-lib-table
+cache/
+
+# Common OS files
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# Build artifacts
+*.o
+*.a
+*.lib
+*.dll
+*.exe
+*.out
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.sym
