@@ -1,8 +1,17 @@
 #include <Arduino.h>
 #include <SPI.h>
+#include <Wire.h>
+
+#include <cstdio>
 #include <cstring>
 
+#include "app/AppUiConfig.h"
 #include "board/BoardDebugLed.h"
+#include "dac/DacChannel.h"
+#include "dac/MCP4725Driver.h"
+#include "dac/MultiDacController.h"
+#include "diagnostics/I2cScanner.h"
+#include "diagnostics/I2cScannerConfig.h"
 #include "display/DisplayConfig.h"
 #include "display/DisplayFacade.h"
 #include "display/ST7789Driver.h"
@@ -14,14 +23,39 @@ arduino::MbedSPI gDisplaySpi(display::config::kDisplaySettings.pinMiso,
                              display::config::kDisplaySettings.pinSck);
 display::ST7789Driver gLowLevelDriver(gDisplaySpi);
 display::DisplayFacade gDisplay(gLowLevelDriver);
+
 input::RotaryEncoder gEncoder({2, 3, false, 4});
 input::Button gEncoderButton({4, true, false, 20, 450, 800});
 
-constexpr size_t kEventLogDepth = 10;
-constexpr size_t kEventTextMax = 34;
-char gEventLog[kEventLogDepth][kEventTextMax]{};
-size_t gEventLogCount = 0;
+constexpr float kDacRefVolts = 3.11F;
+constexpr uint8_t kMcp4725Address1 = 0x60;
+constexpr uint8_t kMcp4725Address2 = 0x61;
+arduino::MbedI2C gDacWire(8, 9);
+diagnostics::I2cScanner gI2cScanner(gDacWire);
+
+dac::MCP4725Driver gDacDriver1({kMcp4725Address1, kDacRefVolts}, gDacWire);
+dac::MCP4725Driver gDacDriver2({kMcp4725Address2, kDacRefVolts}, gDacWire);
+dac::DacChannel gDac1({"DAC-1", gDacDriver1, 1024});
+dac::DacChannel gDac2({"DAC-2", gDacDriver2, 2048});
+dac::DacChannel *gDacChannels[] = {&gDac1, &gDac2};
+dac::MultiDacController gDacController(gDacChannels,
+                                        sizeof(gDacChannels) / sizeof(gDacChannels[0]));
+
 bool gUiDirty = true;
+bool gUiStaticDrawn = false;
+char gStatusText[64] = "System init...";
+
+struct CachedLine {
+  char text[80];
+  uint16_t color;
+  bool valid;
+};
+
+constexpr size_t kUiMaxChannels = 8;
+CachedLine gDigitInfoLine{{0}, 0, false};
+CachedLine gChannelMainLines[kUiMaxChannels]{};
+CachedLine gChannelCodeLines[kUiMaxChannels]{};
+CachedLine gStatusLine{{0}, 0, false};
 
 void emitSpiClockBurst() {
   const auto &cfg = display::config::kDisplaySettings;
@@ -40,39 +74,158 @@ void emitSpiClockBurst() {
   gDisplaySpi.endTransaction();
 }
 
-void pushEvent(const char *eventText) {
-  if (gEventLogCount < kEventLogDepth) {
-    std::strncpy(gEventLog[gEventLogCount], eventText, kEventTextMax - 1);
-    gEventLog[gEventLogCount][kEventTextMax - 1] = '\0';
-    ++gEventLogCount;
-  } else {
-    for (size_t i = 1; i < kEventLogDepth; ++i) {
-      std::strncpy(gEventLog[i - 1], gEventLog[i], kEventTextMax);
-    }
-    std::strncpy(gEventLog[kEventLogDepth - 1], eventText, kEventTextMax - 1);
-    gEventLog[kEventLogDepth - 1][kEventTextMax - 1] = '\0';
-  }
-  Serial.println(eventText);
+void setStatus(const char *text) {
+  std::strncpy(gStatusText, text, sizeof(gStatusText) - 1);
+  gStatusText[sizeof(gStatusText) - 1] = '\0';
+  Serial.println(gStatusText);
   gUiDirty = true;
 }
 
-void drawUi() {
-  gDisplay.clear(display::Colors::Black);
-  gDisplay.drawText(12, 12, "Input demo", display::Colors::Yellow, display::Colors::Black, 2);
-  gDisplay.drawText(12, 42, "Encoder A/B: GP2/GP3", display::Colors::White, display::Colors::Black, 1);
-  gDisplay.drawText(12, 56, "Button: GP4", display::Colors::White, display::Colors::Black, 1);
-  gDisplay.drawText(12, 68, "LongPress: 800ms", display::Colors::White, display::Colors::Black, 1);
-
-  char positionText[32];
-  snprintf(positionText, sizeof(positionText), "Position: %ld", static_cast<long>(gEncoder.position()));
-  gDisplay.drawText(12, 82, positionText, display::Colors::Cyan, display::Colors::Black, 1);
-
-  gDisplay.drawRect(8, 96, 224, 212, display::Colors::Gray);
-  gDisplay.drawText(14, 104, "Events:", display::Colors::Green, display::Colors::Black, 1);
-  for (size_t i = 0; i < gEventLogCount; ++i) {
-    gDisplay.drawText(14, 120 + static_cast<int16_t>(i * 18), gEventLog[i], display::Colors::White,
-                      display::Colors::Black, 1);
+void formatCodeWithSelectedDigit(uint16_t code, uint8_t digitsCount,
+                                 uint8_t selectedDigitFromRight,
+                                 bool highlight, char *out, size_t outSize) {
+  if (out == nullptr || outSize == 0) {
+    return;
   }
+
+  char digitsBuffer[8] = {0};
+  std::snprintf(digitsBuffer, sizeof(digitsBuffer), "%0*u", digitsCount, code);
+
+  size_t outPos = 0;
+  const int8_t selectedFromLeft =
+      static_cast<int8_t>(digitsCount - selectedDigitFromRight - 1U);
+  for (uint8_t i = 0; i < digitsCount && outPos + 1 < outSize; ++i) {
+    if (highlight && static_cast<int8_t>(i) == selectedFromLeft && outPos + 3 < outSize) {
+      out[outPos++] = '[';
+      out[outPos++] = digitsBuffer[i];
+      out[outPos++] = ']';
+    } else {
+      out[outPos++] = digitsBuffer[i];
+    }
+  }
+  out[outPos] = '\0';
+}
+
+void drawStaticUi() {
+  gDisplay.clear(display::Colors::Black);
+  gDisplay.drawText(8, 8, "Multi-DAC MCP4725 Demo", display::Colors::Yellow, display::Colors::Black,
+                    1);
+  gDisplay.drawText(8, 24, "ENCODER: GP2/GP3, BUTTON: GP4", display::Colors::White,
+                    display::Colors::Black, 1);
+  gDisplay.drawText(8, 38, "Short click: digit, Long: active DAC", display::Colors::White,
+                    display::Colors::Black, 1);
+  gDisplay.drawRect(6, 178, static_cast<int16_t>(gDisplay.width() - 12), 54, display::Colors::Gray);
+  gDisplay.drawText(12, 186, "Status:", display::Colors::Magenta, display::Colors::Black, 1);
+  gUiStaticDrawn = true;
+}
+
+void resetDynamicCache() {
+  gDigitInfoLine.valid = false;
+  gStatusLine.valid = false;
+  for (size_t i = 0; i < kUiMaxChannels; ++i) {
+    gChannelMainLines[i].valid = false;
+    gChannelCodeLines[i].valid = false;
+  }
+}
+
+void drawCachedLine(int16_t x, int16_t y, int16_t clearWidth, CachedLine &cache,
+                    const char *text, uint16_t fg, uint16_t bg) {
+  if (text == nullptr) {
+    return;
+  }
+
+  const bool textChanged = !cache.valid || std::strncmp(cache.text, text, sizeof(cache.text)) != 0;
+  const bool colorChanged = !cache.valid || cache.color != fg;
+  if (!textChanged && !colorChanged) {
+    return;
+  }
+
+  gDisplay.fillRect(x, y, clearWidth, 8, bg);
+  gDisplay.drawText(x, y, text, fg, bg, 1);
+
+  std::strncpy(cache.text, text, sizeof(cache.text) - 1);
+  cache.text[sizeof(cache.text) - 1] = '\0';
+  cache.color = fg;
+  cache.valid = true;
+}
+
+void drawDynamicUi() {
+  if (!gUiStaticDrawn) {
+    drawStaticUi();
+  }
+
+#if !APP_UI_ENABLE_DIRTY_LINE_REDRAW
+  // Legacy mode: refresh full dynamic zones.
+  gDisplay.fillRect(8, 56, static_cast<int16_t>(gDisplay.width() - 16), 116, display::Colors::Black);
+  gDisplay.fillRect(12, 202, static_cast<int16_t>(gDisplay.width() - 24), 16, display::Colors::Black);
+#endif
+
+  const dac::DacChannel *active = gDacController.activeChannel();
+  const uint8_t activeDigit = gDacController.activeDigitIndex();
+  char digitInfo[48];
+  std::snprintf(digitInfo, sizeof(digitInfo), "Edit digit weight: %u", gDacController.activeDigitWeight());
+
+#if APP_UI_ENABLE_DIRTY_LINE_REDRAW
+  drawCachedLine(8, 56, static_cast<int16_t>(gDisplay.width() - 16), gDigitInfoLine, digitInfo,
+                 display::Colors::Cyan, display::Colors::Black);
+#else
+  gDisplay.drawText(8, 56, digitInfo, display::Colors::Cyan, display::Colors::Black, 1);
+#endif
+
+  for (size_t i = 0; i < gDacController.channelCount(); ++i) {
+    const dac::DacChannel *channel = gDacController.channel(i);
+    if (channel == nullptr) {
+      continue;
+    }
+
+    const bool isActive = (channel == active);
+    const uint16_t fg = isActive ? display::Colors::Green : display::Colors::White;
+    const uint16_t bg = display::Colors::Black;
+
+    char line[64];
+    const uint32_t millivolts = static_cast<uint32_t>(channel->voltage() * 1000.0F + 0.5F);
+    const uint16_t percents = static_cast<uint16_t>(channel->percent() + 0.5F);
+    std::snprintf(line, sizeof(line), "%c %s  %4lumV  %3u%%",
+                  isActive ? '>' : ' ', channel->name(),
+                  static_cast<unsigned long>(millivolts), percents);
+    const int16_t mainY = static_cast<int16_t>(78 + i * 48);
+#if APP_UI_ENABLE_DIRTY_LINE_REDRAW
+    if (i < kUiMaxChannels) {
+      drawCachedLine(8, mainY, static_cast<int16_t>(gDisplay.width() - 16), gChannelMainLines[i],
+                     line, fg, bg);
+    } else {
+      gDisplay.drawText(8, mainY, line, fg, bg, 1);
+    }
+#else
+    gDisplay.drawText(8, mainY, line, fg, bg, 1);
+#endif
+
+    char codeText[24];
+    formatCodeWithSelectedDigit(channel->code(), channel->digitsCount(), activeDigit, isActive,
+                                codeText, sizeof(codeText));
+
+    char codeLine[48];
+    std::snprintf(codeLine, sizeof(codeLine), "Code: %s / %u", codeText, channel->maxCode());
+    const int16_t codeY = static_cast<int16_t>(94 + i * 48);
+#if APP_UI_ENABLE_DIRTY_LINE_REDRAW
+    if (i < kUiMaxChannels) {
+      drawCachedLine(24, codeY, static_cast<int16_t>(gDisplay.width() - 32), gChannelCodeLines[i],
+                     codeLine, fg, bg);
+    } else {
+      gDisplay.drawText(24, codeY, codeLine, fg, bg, 1);
+    }
+#else
+    gDisplay.drawText(24, codeY, codeLine, fg, bg, 1);
+#endif
+  }
+
+#if APP_UI_ENABLE_DIRTY_LINE_REDRAW
+  drawCachedLine(12, 202, static_cast<int16_t>(gDisplay.width() - 24), gStatusLine, gStatusText,
+                 display::Colors::White, display::Colors::Black);
+#else
+  gDisplay.drawText(12, 202, gStatusText, display::Colors::White, display::Colors::Black, 1);
+#endif
+
   gUiDirty = false;
 }
 }  // namespace
@@ -81,16 +234,15 @@ void setup() {
   Serial.begin(115200);
   delay(300);
 
-  // First-level board probe: explicit square wave on debug LED pin.
   board_debug::rawPinProbeBurst();
   delay(100);
-
   board_debug::init();
   board_debug::fastStartupBlink();
 
-  // Hard SPI probe: should produce a visible SCK burst on oscilloscope.
   emitSpiClockBurst();
   delay(50);
+
+  gDacWire.begin();
 
   if (!gDisplay.begin()) {
     while (true) {
@@ -98,35 +250,50 @@ void setup() {
     }
   }
 
+#if DIAGNOSTICS_I2C_SCANNER_ENABLE
+  const diagnostics::I2cScanResult i2cScan = gI2cScanner.scan();
+  gI2cScanner.printToSerial(i2cScan);
+  gI2cScanner.drawToDisplay(gDisplay, i2cScan);
+  delay(DIAGNOSTICS_I2C_SCANNER_SCREEN_HOLD_MS);
+#endif
+
   gEncoder.begin();
   gEncoderButton.begin();
 
-  pushEvent("Ready: rotate or press.");
-  pushEvent("BTN: click=release, long=instant");
-  drawUi();
+  if (!gDacController.begin()) {
+    setStatus("DAC init error: check I2C and addr");
+  } else {
+    setStatus("Ready: rotate encoder to change DAC");
+  }
+
+  drawStaticUi();
+  resetDynamicCache();
+  drawDynamicUi();
 }
 
 void loop() {
   board_debug::slowHeartbeat();
 
   const int8_t encoderStep = gEncoder.update();
-  if (encoderStep > 0) {
-    pushEvent("ENCODER: CW");
-  } else if (encoderStep < 0) {
-    pushEvent("ENCODER: CCW");
+  if (encoderStep != 0) {
+    if (gDacController.adjustActiveByDigitSteps(encoderStep)) {
+      setStatus(encoderStep > 0 ? "Value increased" : "Value decreased");
+    } else {
+      setStatus("DAC write failed");
+    }
   }
 
   const input::ButtonEventType buttonEvent = gEncoderButton.update();
   if (buttonEvent == input::ButtonEventType::LongPressed) {
-    pushEvent("BUTTON: LONG PRESS");
+    gDacController.selectNextChannel();
+    setStatus("Active DAC switched");
   } else if (buttonEvent == input::ButtonEventType::Clicked) {
-    pushEvent("BUTTON: CLICKED");
-  } else if (buttonEvent == input::ButtonEventType::Released) {
-    pushEvent("BUTTON: RELEASED");
+    gDacController.selectNextDigit();
+    setStatus("Edit digit changed");
   }
 
   if (gUiDirty) {
-    drawUi();
+    drawDynamicUi();
   }
 
   delay(1);

@@ -1,4 +1,5 @@
 #include "display/DisplayFacade.h"
+#include "display/DisplayPerfConfig.h"
 
 namespace {
 // 5x7 font for ASCII characters 0x20..0x7E.
@@ -298,6 +299,33 @@ void DisplayFacade::drawChar(int16_t x, int16_t y, char c, uint16_t color,
   if (size == 0) {
     return;
   }
+
+#if DISPLAY_FACADE_ENABLE_FAST_TEXT
+  if (size == 1 && x >= 0 && y >= 0 &&
+      x + 5 < static_cast<int16_t>(driver_.width()) &&
+      y + 6 < static_cast<int16_t>(driver_.height())) {
+    const uint8_t *glyph = fontForChar(c);
+    constexpr uint16_t kFastCharWidth = 6;
+    constexpr uint16_t kFastCharHeight = 7;
+    uint16_t pixels[kFastCharWidth * kFastCharHeight];
+
+    for (uint8_t row = 0; row < kFastCharHeight; ++row) {
+      for (uint8_t col = 0; col < kFastCharWidth; ++col) {
+        uint16_t pixelColor = bg;
+        if (col < 5) {
+          const bool isSet = ((glyph[col] >> row) & 0x01U) != 0;
+          pixelColor = isSet ? color : bg;
+        }
+        pixels[row * kFastCharWidth + col] = pixelColor;
+      }
+    }
+
+    driver_.setAddressWindow(static_cast<uint16_t>(x), static_cast<uint16_t>(y),
+                             kFastCharWidth, kFastCharHeight);
+    driver_.writePixels(pixels, kFastCharWidth * kFastCharHeight);
+    return;
+  }
+#endif
 
   const uint8_t *glyph = fontForChar(c);
   for (uint8_t col = 0; col < 5; ++col) {
