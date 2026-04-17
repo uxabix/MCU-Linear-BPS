@@ -1,10 +1,12 @@
 #include <Arduino.h>
 #include <SPI.h>
+#include <cstring>
 
 #include "board/BoardDebugLed.h"
 #include "display/DisplayConfig.h"
 #include "display/DisplayFacade.h"
 #include "display/ST7789Driver.h"
+#include "input/InputDevices.h"
 
 namespace {
 arduino::MbedSPI gDisplaySpi(display::config::kDisplaySettings.pinMiso,
@@ -12,6 +14,14 @@ arduino::MbedSPI gDisplaySpi(display::config::kDisplaySettings.pinMiso,
                              display::config::kDisplaySettings.pinSck);
 display::ST7789Driver gLowLevelDriver(gDisplaySpi);
 display::DisplayFacade gDisplay(gLowLevelDriver);
+input::RotaryEncoder gEncoder({2, 3, false, 4});
+input::Button gEncoderButton({4, true, false, 20, 450, 800});
+
+constexpr size_t kEventLogDepth = 10;
+constexpr size_t kEventTextMax = 34;
+char gEventLog[kEventLogDepth][kEventTextMax]{};
+size_t gEventLogCount = 0;
+bool gUiDirty = true;
 
 void emitSpiClockBurst() {
   const auto &cfg = display::config::kDisplaySettings;
@@ -28,6 +38,42 @@ void emitSpiClockBurst() {
     digitalWrite(cfg.pinCs, HIGH);
   }
   gDisplaySpi.endTransaction();
+}
+
+void pushEvent(const char *eventText) {
+  if (gEventLogCount < kEventLogDepth) {
+    std::strncpy(gEventLog[gEventLogCount], eventText, kEventTextMax - 1);
+    gEventLog[gEventLogCount][kEventTextMax - 1] = '\0';
+    ++gEventLogCount;
+  } else {
+    for (size_t i = 1; i < kEventLogDepth; ++i) {
+      std::strncpy(gEventLog[i - 1], gEventLog[i], kEventTextMax);
+    }
+    std::strncpy(gEventLog[kEventLogDepth - 1], eventText, kEventTextMax - 1);
+    gEventLog[kEventLogDepth - 1][kEventTextMax - 1] = '\0';
+  }
+  Serial.println(eventText);
+  gUiDirty = true;
+}
+
+void drawUi() {
+  gDisplay.clear(display::Colors::Black);
+  gDisplay.drawText(12, 12, "Input demo", display::Colors::Yellow, display::Colors::Black, 2);
+  gDisplay.drawText(12, 42, "Encoder A/B: GP2/GP3", display::Colors::White, display::Colors::Black, 1);
+  gDisplay.drawText(12, 56, "Button: GP4", display::Colors::White, display::Colors::Black, 1);
+  gDisplay.drawText(12, 68, "LongPress: 800ms", display::Colors::White, display::Colors::Black, 1);
+
+  char positionText[32];
+  snprintf(positionText, sizeof(positionText), "Position: %ld", static_cast<long>(gEncoder.position()));
+  gDisplay.drawText(12, 82, positionText, display::Colors::Cyan, display::Colors::Black, 1);
+
+  gDisplay.drawRect(8, 96, 224, 212, display::Colors::Gray);
+  gDisplay.drawText(14, 104, "Events:", display::Colors::Green, display::Colors::Black, 1);
+  for (size_t i = 0; i < gEventLogCount; ++i) {
+    gDisplay.drawText(14, 120 + static_cast<int16_t>(i * 18), gEventLog[i], display::Colors::White,
+                      display::Colors::Black, 1);
+  }
+  gUiDirty = false;
 }
 }  // namespace
 
@@ -52,25 +98,36 @@ void setup() {
     }
   }
 
-  // Bring-up test pattern: if this is not visible, issue is in wiring or low-level SPI.
-  gDisplay.clear(display::Colors::Red);
-  delay(700);
-  gDisplay.clear(display::Colors::Green);
-  delay(700);
-  gDisplay.clear(display::Colors::Blue);
-  delay(700);
+  gEncoder.begin();
+  gEncoderButton.begin();
+
+  pushEvent("Ready: rotate or press.");
+  pushEvent("BTN: click=release, long=instant");
+  drawUi();
 }
 
 void loop() {
   board_debug::slowHeartbeat();
 
-  gDisplay.fillRect(10, 10, 220, 300, display::Colors::Black);
-  gDisplay.drawRect(10, 10, 220, 300, display::Colors::White);
-  gDisplay.drawText(20, 24, "ST7789V test", display::Colors::Yellow,
-                    display::Colors::Black, 2);
-  gDisplay.drawText(20, 58, "If you see this,", display::Colors::White,
-                    display::Colors::Black, 1);
-  gDisplay.drawText(20, 74, "SPI works.", display::Colors::White,
-                    display::Colors::Black, 1);
-  delay(1500);
+  const int8_t encoderStep = gEncoder.update();
+  if (encoderStep > 0) {
+    pushEvent("ENCODER: CW");
+  } else if (encoderStep < 0) {
+    pushEvent("ENCODER: CCW");
+  }
+
+  const input::ButtonEventType buttonEvent = gEncoderButton.update();
+  if (buttonEvent == input::ButtonEventType::LongPressed) {
+    pushEvent("BUTTON: LONG PRESS");
+  } else if (buttonEvent == input::ButtonEventType::Clicked) {
+    pushEvent("BUTTON: CLICKED");
+  } else if (buttonEvent == input::ButtonEventType::Released) {
+    pushEvent("BUTTON: RELEASED");
+  }
+
+  if (gUiDirty) {
+    drawUi();
+  }
+
+  delay(1);
 }

@@ -23,6 +23,8 @@ struct DisplaySettings {
   uint32_t spiFrequencyHz;
   // Screen orientation: 0=portrait, 1=landscape, 2=portrait flipped, 3=landscape flipped.
   uint8_t rotation;
+  // If true, mirrors image top/bottom only in landscape modes (rotation 1 or 3).
+  bool flipLandscapeVertical;
   uint16_t xOffset;
   uint16_t yOffset;
   // true enables color inversion command (useful for panels with inverted default colors).
@@ -46,6 +48,7 @@ constexpr DisplaySettings kDisplaySettings{
     .pinBl = 21,
     .spiFrequencyHz = 40'000'000,
     .rotation = 1,
+    .flipLandscapeVertical = true,
     .xOffset = 0,
     .yOffset = 0,
     .invertColors = true,

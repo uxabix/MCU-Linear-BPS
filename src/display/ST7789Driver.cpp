@@ -212,6 +212,12 @@ void ST7789Driver::setRotation(uint8_t rotation) {
       break;
   }
 
+  const bool isLandscape = (normalized == 1U) || (normalized == 3U);
+  if (isLandscape && cfg_.flipLandscapeVertical) {
+    // With MV enabled, MX corresponds to vertical mirror in screen coordinates.
+    madCtl ^= kMadCtlMx;
+  }
+
   writeCommand(kCmdMadCtl);
   writeData(&madCtl, 1);
 }

@@ -5,7 +5,7 @@
 
 // Master switch for board debug LED logic.
 #ifndef BOARD_DEBUG_LED_ENABLE
-#define BOARD_DEBUG_LED_ENABLE 0
+#define BOARD_DEBUG_LED_ENABLE 1
 #endif
 
 // Select WS2812 (single-wire RGB LED) backend.
