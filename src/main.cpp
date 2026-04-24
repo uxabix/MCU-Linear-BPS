@@ -6,6 +6,8 @@
 #include <cstring>
 
 #include "app/AppUiConfig.h"
+#include "adc/ADS1115Driver.h"
+#include "adc/AdcSensor.h"
 #include "board/BoardDebugLed.h"
 #include "dac/DacChannel.h"
 #include "dac/MCP4725Driver.h"
@@ -41,6 +43,25 @@ dac::DacChannel *gDacChannels[] = {&gDac1, &gDac2};
 dac::MultiDacController gDacController(gDacChannels,
                                         sizeof(gDacChannels) / sizeof(gDacChannels[0]));
 
+constexpr uint8_t kAds1115Address = 0x48;
+adc::ADS1115Driver gAdcDriver1(
+    {.i2cAddress = kAds1115Address, .gain = adc::Ads1115Gain::Fs6144}, gDacWire);
+adc::ADS1115Driver gAdcDriver2(
+    {.i2cAddress = kAds1115Address, .gain = adc::Ads1115Gain::Fs4096}, gDacWire);
+
+adc::AdcSensor gVoltageSensor1(gAdcDriver1, {.name = "ADS-DIFF01",
+                                             .type = adc::SensorType::Voltage,
+                                             .mode = adc::AdcMeasurementMode::Differential,
+                                             .positiveChannel = 0,
+                                             .negativeChannel = 1,
+                                             .divider = {.topOhms = 33000.0F, .bottomOhms = 10000.0F}});
+adc::AdcSensor gVoltageSensor2(gAdcDriver2, {.name = "ADS-DIFF23",
+                                             .type = adc::SensorType::Voltage,
+                                             .mode = adc::AdcMeasurementMode::Differential,
+                                             .positiveChannel = 2,
+                                             .negativeChannel = 3,
+                                             .divider = {.topOhms = 47000.0F, .bottomOhms = 15000.0F}});
+
 bool gUiDirty = true;
 bool gUiStaticDrawn = false;
 char gStatusText[64] = "System init...";
@@ -56,6 +77,13 @@ CachedLine gDigitInfoLine{{0}, 0, false};
 CachedLine gChannelMainLines[kUiMaxChannels]{};
 CachedLine gChannelCodeLines[kUiMaxChannels]{};
 CachedLine gStatusLine{{0}, 0, false};
+CachedLine gAdcLine1{{0}, 0, false};
+CachedLine gAdcLine2{{0}, 0, false};
+
+adc::SensorReading gReading1{};
+adc::SensorReading gReading2{};
+uint32_t gLastAdcReadMs = 0;
+constexpr uint32_t kAdcReadPeriodMs = 250;
 
 void emitSpiClockBurst() {
   const auto &cfg = display::config::kDisplaySettings;
@@ -116,6 +144,7 @@ void drawStaticUi() {
                     display::Colors::Black, 1);
   gDisplay.drawRect(6, 178, static_cast<int16_t>(gDisplay.width() - 12), 54, display::Colors::Gray);
   gDisplay.drawText(12, 186, "Status:", display::Colors::Magenta, display::Colors::Black, 1);
+  gDisplay.drawText(8, 154, "ADC ADS1115:", display::Colors::Cyan, display::Colors::Black, 1);
   gUiStaticDrawn = true;
 }
 
@@ -126,6 +155,8 @@ void resetDynamicCache() {
     gChannelMainLines[i].valid = false;
     gChannelCodeLines[i].valid = false;
   }
+  gAdcLine1.valid = false;
+  gAdcLine2.valid = false;
 }
 
 void drawCachedLine(int16_t x, int16_t y, int16_t clearWidth, CachedLine &cache,
@@ -219,6 +250,36 @@ void drawDynamicUi() {
 #endif
   }
 
+  char adcLine1[80];
+  char adcLine2[80];
+  if (gReading1.ok) {
+    const uint32_t milliVolts = static_cast<uint32_t>(gReading1.value * 1000.0F + 0.5F);
+    std::snprintf(adcLine1, sizeof(adcLine1), "%s AIN0-AIN1 G=6.144 DIV=33k/10k: %lumV",
+                  gReading1.name, static_cast<unsigned long>(milliVolts));
+  } else {
+    std::snprintf(adcLine1, sizeof(adcLine1), "%s AIN0-AIN1 G=6.144 DIV=33k/10k: read error",
+                  gVoltageSensor1.config().name);
+  }
+
+  if (gReading2.ok) {
+    const uint32_t milliVolts = static_cast<uint32_t>(gReading2.value * 1000.0F + 0.5F);
+    std::snprintf(adcLine2, sizeof(adcLine2), "%s AIN2-AIN3 G=4.096 DIV=47k/15k: %lumV",
+                  gReading2.name, static_cast<unsigned long>(milliVolts));
+  } else {
+    std::snprintf(adcLine2, sizeof(adcLine2), "%s AIN2-AIN3 G=4.096 DIV=47k/15k: read error",
+                  gVoltageSensor2.config().name);
+  }
+
+#if APP_UI_ENABLE_DIRTY_LINE_REDRAW
+  drawCachedLine(8, 164, static_cast<int16_t>(gDisplay.width() - 16), gAdcLine1, adcLine1,
+                 display::Colors::White, display::Colors::Black);
+  drawCachedLine(8, 172, static_cast<int16_t>(gDisplay.width() - 16), gAdcLine2, adcLine2,
+                 display::Colors::White, display::Colors::Black);
+#else
+  gDisplay.drawText(8, 164, adcLine1, display::Colors::White, display::Colors::Black, 1);
+  gDisplay.drawText(8, 172, adcLine2, display::Colors::White, display::Colors::Black, 1);
+#endif
+
 #if APP_UI_ENABLE_DIRTY_LINE_REDRAW
   drawCachedLine(12, 202, static_cast<int16_t>(gDisplay.width() - 24), gStatusLine, gStatusText,
                  display::Colors::White, display::Colors::Black);
@@ -266,6 +327,16 @@ void setup() {
     setStatus("Ready: rotate encoder to change DAC");
   }
 
+  const bool adcOk1 = gVoltageSensor1.begin();
+  const bool adcOk2 = gVoltageSensor2.begin();
+  if (!adcOk1 || !adcOk2) {
+    setStatus("ADC init warning: check ADS1115 wiring");
+  }
+
+  gReading1 = gVoltageSensor1.read();
+  gReading2 = gVoltageSensor2.read();
+  gLastAdcReadMs = millis();
+
   drawStaticUi();
   resetDynamicCache();
   drawDynamicUi();
@@ -290,6 +361,30 @@ void loop() {
   } else if (buttonEvent == input::ButtonEventType::Clicked) {
     gDacController.selectNextDigit();
     setStatus("Edit digit changed");
+  }
+
+  const uint32_t nowMs = millis();
+  if (nowMs - gLastAdcReadMs >= kAdcReadPeriodMs) {
+    gLastAdcReadMs = nowMs;
+    gReading1 = gVoltageSensor1.read();
+    gReading2 = gVoltageSensor2.read();
+    gUiDirty = true;
+
+    if (gReading1.ok && gReading2.ok) {
+      const uint32_t mv1 = static_cast<uint32_t>(gReading1.value * 1000.0F + 0.5F);
+      const uint32_t mv2 = static_cast<uint32_t>(gReading2.value * 1000.0F + 0.5F);
+      Serial.print("[ADC] ");
+      Serial.print(gReading1.name);
+      Serial.print(": ");
+      Serial.print(static_cast<unsigned long>(mv1));
+      Serial.print("mV, ");
+      Serial.print(gReading2.name);
+      Serial.print(": ");
+      Serial.print(static_cast<unsigned long>(mv2));
+      Serial.println("mV");
+    } else {
+      Serial.println("[ADC] read error");
+    }
   }
 
   if (gUiDirty) {
