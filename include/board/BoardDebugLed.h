@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <mbed.h>
 
 #include "board/BoardDebugConfig.h"
 
@@ -11,6 +12,10 @@
 namespace board_debug {
 
 #if BOARD_DEBUG_LED_ENABLE
+inline void delayMsCompat(uint32_t ms) {
+  rtos::ThisThread::sleep_for(std::chrono::milliseconds(ms));
+}
+
 constexpr uint8_t kStatusLedPin = BOARD_DEBUG_STATUS_LED_PIN;
 constexpr bool kStatusLedActiveHigh = BOARD_DEBUG_STATUS_LED_ACTIVE_HIGH != 0;
 
@@ -118,10 +123,10 @@ inline void fastStartupBlink() {
   for (uint8_t i = 0; i < 8; ++i) {
     setStatusLed(true);
     setColor(true, false, true);
-    delay(60);
+    delayMsCompat(60);
     setStatusLed(false);
     setColor(false, false, false);
-    delay(60);
+    delayMsCompat(60);
   }
 }
 

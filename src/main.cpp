@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <Wire.h>
+#include <mbed.h>
 
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,8 @@
 #include "input/InputDevices.h"
 
 namespace {
+using namespace std::chrono_literals;
+
 arduino::MbedSPI gDisplaySpi(display::config::kDisplaySettings.pinMiso,
                              display::config::kDisplaySettings.pinMosi,
                              display::config::kDisplaySettings.pinSck);
@@ -82,8 +85,22 @@ CachedLine gAdcLine2{{0}, 0, false};
 
 adc::SensorReading gReading1{};
 adc::SensorReading gReading2{};
-uint32_t gLastAdcReadMs = 0;
 constexpr uint32_t kAdcReadPeriodMs = 250;
+
+rtos::Mutex gI2cMutex;
+rtos::Mutex gStateMutex;
+rtos::Mutex gSerialMutex;
+rtos::Mutex gInputMutex;
+
+rtos::Thread gInputThread;
+rtos::Thread gControlThread;
+rtos::Thread gAdcThread;
+rtos::Thread gUiThread;
+rtos::Thread gHeartbeatThread;
+
+int32_t gPendingEncoderSteps = 0;
+bool gPendingClick = false;
+bool gPendingLongPress = false;
 
 void emitSpiClockBurst() {
   const auto &cfg = display::config::kDisplaySettings;
@@ -103,10 +120,15 @@ void emitSpiClockBurst() {
 }
 
 void setStatus(const char *text) {
+  gStateMutex.lock();
   std::strncpy(gStatusText, text, sizeof(gStatusText) - 1);
   gStatusText[sizeof(gStatusText) - 1] = '\0';
-  Serial.println(gStatusText);
   gUiDirty = true;
+  gStateMutex.unlock();
+
+  gSerialMutex.lock();
+  Serial.println(gStatusText);
+  gSerialMutex.unlock();
 }
 
 void formatCodeWithSelectedDigit(uint16_t code, uint8_t digitsCount,
@@ -289,6 +311,131 @@ void drawDynamicUi() {
 
   gUiDirty = false;
 }
+
+void inputTask() {
+  for (;;) {
+    const int8_t encoderStep = gEncoder.update();
+    if (encoderStep != 0) {
+      gInputMutex.lock();
+      gPendingEncoderSteps += encoderStep;
+      gInputMutex.unlock();
+    }
+
+    const input::ButtonEventType buttonEvent = gEncoderButton.update();
+    if (buttonEvent == input::ButtonEventType::LongPressed) {
+      gInputMutex.lock();
+      gPendingLongPress = true;
+      gInputMutex.unlock();
+    } else if (buttonEvent == input::ButtonEventType::Clicked) {
+      gInputMutex.lock();
+      gPendingClick = true;
+      gInputMutex.unlock();
+    }
+
+    rtos::ThisThread::sleep_for(1ms);
+  }
+}
+
+void controlTask() {
+  for (;;) {
+    int32_t encoderSteps = 0;
+    bool click = false;
+    bool longPress = false;
+    gInputMutex.lock();
+    encoderSteps = gPendingEncoderSteps;
+    gPendingEncoderSteps = 0;
+    click = gPendingClick;
+    longPress = gPendingLongPress;
+    gPendingClick = false;
+    gPendingLongPress = false;
+    gInputMutex.unlock();
+
+    if (encoderSteps != 0) {
+      const int8_t direction = encoderSteps > 0 ? 1 : -1;
+      int32_t remaining = encoderSteps > 0 ? encoderSteps : -encoderSteps;
+      bool ok = true;
+      gI2cMutex.lock();
+      gStateMutex.lock();
+      while (remaining > 0) {
+        ok = ok && gDacController.adjustActiveByDigitSteps(direction);
+        --remaining;
+      }
+      gUiDirty = true;
+      gStateMutex.unlock();
+      gI2cMutex.unlock();
+      setStatus(ok ? (encoderSteps > 0 ? "Value increased" : "Value decreased") : "DAC write failed");
+    } else if (longPress) {
+      gStateMutex.lock();
+      gDacController.selectNextChannel();
+      gUiDirty = true;
+      gStateMutex.unlock();
+      setStatus("Active DAC switched");
+    } else if (click) {
+      gStateMutex.lock();
+      gDacController.selectNextDigit();
+      gUiDirty = true;
+      gStateMutex.unlock();
+      setStatus("Edit digit changed");
+    }
+
+    rtos::ThisThread::sleep_for(5ms);
+  }
+}
+
+void adcTask() {
+  for (;;) {
+    rtos::ThisThread::sleep_for(std::chrono::milliseconds(kAdcReadPeriodMs));
+
+    gI2cMutex.lock();
+    const adc::SensorReading reading1 = gVoltageSensor1.read();
+    const adc::SensorReading reading2 = gVoltageSensor2.read();
+    gI2cMutex.unlock();
+
+    gStateMutex.lock();
+    gReading1 = reading1;
+    gReading2 = reading2;
+    gUiDirty = true;
+    gStateMutex.unlock();
+
+    gSerialMutex.lock();
+    if (reading1.ok && reading2.ok) {
+      const uint32_t mv1 = static_cast<uint32_t>(reading1.value * 1000.0F + 0.5F);
+      const uint32_t mv2 = static_cast<uint32_t>(reading2.value * 1000.0F + 0.5F);
+      Serial.print("[ADC] ");
+      Serial.print(reading1.name);
+      Serial.print(": ");
+      Serial.print(static_cast<unsigned long>(mv1));
+      Serial.print("mV, ");
+      Serial.print(reading2.name);
+      Serial.print(": ");
+      Serial.print(static_cast<unsigned long>(mv2));
+      Serial.println("mV");
+    } else {
+      Serial.println("[ADC] read error");
+    }
+    gSerialMutex.unlock();
+  }
+}
+
+void uiTask() {
+  for (;;) {
+    bool needDraw = false;
+    gStateMutex.lock();
+    needDraw = gUiDirty;
+    if (needDraw) {
+      drawDynamicUi();
+    }
+    gStateMutex.unlock();
+    rtos::ThisThread::sleep_for(20ms);
+  }
+}
+
+void heartbeatTask() {
+  for (;;) {
+    board_debug::slowHeartbeat();
+    rtos::ThisThread::sleep_for(50ms);
+  }
+}
 }  // namespace
 
 void setup() {
@@ -321,75 +468,34 @@ void setup() {
   gEncoder.begin();
   gEncoderButton.begin();
 
-  if (!gDacController.begin()) {
+  gI2cMutex.lock();
+  const bool dacOk = gDacController.begin();
+  const bool adcOk1 = gVoltageSensor1.begin();
+  const bool adcOk2 = gVoltageSensor2.begin();
+  gReading1 = gVoltageSensor1.read();
+  gReading2 = gVoltageSensor2.read();
+  gI2cMutex.unlock();
+
+  if (!dacOk) {
     setStatus("DAC init error: check I2C and addr");
   } else {
     setStatus("Ready: rotate encoder to change DAC");
   }
-
-  const bool adcOk1 = gVoltageSensor1.begin();
-  const bool adcOk2 = gVoltageSensor2.begin();
   if (!adcOk1 || !adcOk2) {
     setStatus("ADC init warning: check ADS1115 wiring");
   }
 
-  gReading1 = gVoltageSensor1.read();
-  gReading2 = gVoltageSensor2.read();
-  gLastAdcReadMs = millis();
-
   drawStaticUi();
   resetDynamicCache();
   drawDynamicUi();
+
+  gInputThread.start(inputTask);
+  gControlThread.start(controlTask);
+  gAdcThread.start(adcTask);
+  gUiThread.start(uiTask);
+  gHeartbeatThread.start(heartbeatTask);
 }
 
 void loop() {
-  board_debug::slowHeartbeat();
-
-  const int8_t encoderStep = gEncoder.update();
-  if (encoderStep != 0) {
-    if (gDacController.adjustActiveByDigitSteps(encoderStep)) {
-      setStatus(encoderStep > 0 ? "Value increased" : "Value decreased");
-    } else {
-      setStatus("DAC write failed");
-    }
-  }
-
-  const input::ButtonEventType buttonEvent = gEncoderButton.update();
-  if (buttonEvent == input::ButtonEventType::LongPressed) {
-    gDacController.selectNextChannel();
-    setStatus("Active DAC switched");
-  } else if (buttonEvent == input::ButtonEventType::Clicked) {
-    gDacController.selectNextDigit();
-    setStatus("Edit digit changed");
-  }
-
-  const uint32_t nowMs = millis();
-  if (nowMs - gLastAdcReadMs >= kAdcReadPeriodMs) {
-    gLastAdcReadMs = nowMs;
-    gReading1 = gVoltageSensor1.read();
-    gReading2 = gVoltageSensor2.read();
-    gUiDirty = true;
-
-    if (gReading1.ok && gReading2.ok) {
-      const uint32_t mv1 = static_cast<uint32_t>(gReading1.value * 1000.0F + 0.5F);
-      const uint32_t mv2 = static_cast<uint32_t>(gReading2.value * 1000.0F + 0.5F);
-      Serial.print("[ADC] ");
-      Serial.print(gReading1.name);
-      Serial.print(": ");
-      Serial.print(static_cast<unsigned long>(mv1));
-      Serial.print("mV, ");
-      Serial.print(gReading2.name);
-      Serial.print(": ");
-      Serial.print(static_cast<unsigned long>(mv2));
-      Serial.println("mV");
-    } else {
-      Serial.println("[ADC] read error");
-    }
-  }
-
-  if (gUiDirty) {
-    drawDynamicUi();
-  }
-
-  delay(1);
+  rtos::ThisThread::sleep_for(1000ms);
 }

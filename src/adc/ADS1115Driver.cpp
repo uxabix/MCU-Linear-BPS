@@ -1,5 +1,7 @@
 #include "adc/ADS1115Driver.h"
 
+#include <mbed.h>
+
 namespace adc {
 
 namespace {
@@ -104,7 +106,7 @@ bool ADS1115Driver::waitForConversionComplete(uint32_t timeoutMs) {
     if ((configReg & kConfigOsSingleShot) != 0) {
       return true;
     }
-    delay(1);
+    rtos::ThisThread::sleep_for(std::chrono::milliseconds(1));
   }
   return false;
 }
