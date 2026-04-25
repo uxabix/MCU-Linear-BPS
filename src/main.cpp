@@ -19,15 +19,18 @@
 #include "display/DisplayFacade.h"
 #include "display/ST7789Driver.h"
 #include "input/InputDevices.h"
+#include "storage/SdCardFileAppender.h"
 
 namespace {
 using namespace std::chrono_literals;
 
-arduino::MbedSPI gDisplaySpi(display::config::kDisplaySettings.pinMiso,
-                             display::config::kDisplaySettings.pinMosi,
-                             display::config::kDisplaySettings.pinSck);
-display::ST7789Driver gLowLevelDriver(gDisplaySpi);
+// Display and SD share one physical SPI bus on the Pico (SCK=GP18, MOSI=GP19,
+// MISO=GP16). Use the single global SPI instance for both, otherwise two
+// separate SPIClass objects fight over the same hardware peripheral.
+display::ST7789Driver gLowLevelDriver(SPI);
 display::DisplayFacade gDisplay(gLowLevelDriver);
+
+constexpr uint8_t kSdChipSelectPin = 22;
 
 input::RotaryEncoder gEncoder({2, 3, false, 4});
 input::Button gEncoderButton({4, true, false, 20, 450, 800});
@@ -91,32 +94,56 @@ rtos::Mutex gI2cMutex;
 rtos::Mutex gStateMutex;
 rtos::Mutex gSerialMutex;
 rtos::Mutex gInputMutex;
+rtos::Mutex gSpiBusMutex;
+
+constexpr uint8_t kSpiOtherCsPins[] = {display::config::kDisplaySettings.pinCs};
 
 rtos::Thread gInputThread;
 rtos::Thread gControlThread;
 rtos::Thread gAdcThread;
 rtos::Thread gUiThread;
 rtos::Thread gHeartbeatThread;
+rtos::Thread gSdLogThread;
+
+storage::SdCardFileAppender gSdAppender({
+    .chipSelectPin = kSdChipSelectPin,
+    .filePath = "/counter.txt",
+    .spiClockHz = 4'000'000,
+    .remountRetryMs = 500,
+    .spiBusMutex = &gSpiBusMutex,
+    .otherChipSelectPins = kSpiOtherCsPins,
+    .otherChipSelectPinsCount = sizeof(kSpiOtherCsPins) / sizeof(kSpiOtherCsPins[0]),
+});
 
 int32_t gPendingEncoderSteps = 0;
 bool gPendingClick = false;
 bool gPendingLongPress = false;
 
-void emitSpiClockBurst() {
+void preInitChipSelects() {
   const auto &cfg = display::config::kDisplaySettings;
-  gDisplaySpi.begin();
-  gDisplaySpi.beginTransaction(SPISettings(1'000'000, MSBFIRST, SPI_MODE0));
   if (cfg.pinCs != 0xFF) {
     pinMode(cfg.pinCs, OUTPUT);
+    digitalWrite(cfg.pinCs, HIGH);
+  }
+  pinMode(kSdChipSelectPin, OUTPUT);
+  digitalWrite(kSdChipSelectPin, HIGH);
+}
+
+void emitSpiClockBurst() {
+  const auto &cfg = display::config::kDisplaySettings;
+  SPI.begin();
+  SPI.beginTransaction(SPISettings(1'000'000, MSBFIRST, SPI_MODE0));
+  digitalWrite(kSdChipSelectPin, HIGH);
+  if (cfg.pinCs != 0xFF) {
     digitalWrite(cfg.pinCs, LOW);
   }
   for (uint32_t i = 0; i < 120000; ++i) {
-    gDisplaySpi.transfer(static_cast<uint8_t>(i));
+    SPI.transfer(static_cast<uint8_t>(i));
   }
   if (cfg.pinCs != 0xFF) {
     digitalWrite(cfg.pinCs, HIGH);
   }
-  gDisplaySpi.endTransaction();
+  SPI.endTransaction();
 }
 
 void setStatus(const char *text) {
@@ -423,9 +450,21 @@ void uiTask() {
     gStateMutex.lock();
     needDraw = gUiDirty;
     if (needDraw) {
-      drawDynamicUi();
+      gUiDirty = false;
     }
     gStateMutex.unlock();
+
+    if (needDraw) {
+      if (gSpiBusMutex.trylock()) {
+        digitalWrite(kSdChipSelectPin, HIGH);
+        drawDynamicUi();
+        gSpiBusMutex.unlock();
+      } else {
+        gStateMutex.lock();
+        gUiDirty = true;
+        gStateMutex.unlock();
+      }
+    }
     rtos::ThisThread::sleep_for(20ms);
   }
 }
@@ -434,6 +473,28 @@ void heartbeatTask() {
   for (;;) {
     board_debug::slowHeartbeat();
     rtos::ThisThread::sleep_for(50ms);
+  }
+}
+
+void sdLogTask() {
+  uint32_t counter = 0;
+  for (;;) {
+    char line[32];
+    std::snprintf(line, sizeof(line), "%lu", static_cast<unsigned long>(counter));
+    const storage::SdCardFileAppender::AppendResult result = gSdAppender.appendLine(line);
+
+    gSerialMutex.lock();
+    if (result == storage::SdCardFileAppender::AppendResult::Ok) {
+      Serial.print("[SD] appended: ");
+      Serial.println(line);
+      ++counter;
+    } else {
+      Serial.print("[SD] append failed: ");
+      Serial.println(storage::toString(result));
+    }
+    gSerialMutex.unlock();
+
+    rtos::ThisThread::sleep_for(1000ms);
   }
 }
 }  // namespace
@@ -447,12 +508,17 @@ void setup() {
   board_debug::init();
   board_debug::fastStartupBlink();
 
+  preInitChipSelects();
   emitSpiClockBurst();
   delay(50);
 
   gDacWire.begin();
 
-  if (!gDisplay.begin()) {
+  gSpiBusMutex.lock();
+  digitalWrite(kSdChipSelectPin, HIGH);
+  const bool displayOk = gDisplay.begin();
+  gSpiBusMutex.unlock();
+  if (!displayOk) {
     while (true) {
       delay(1000);
     }
@@ -461,12 +527,16 @@ void setup() {
 #if DIAGNOSTICS_I2C_SCANNER_ENABLE
   const diagnostics::I2cScanResult i2cScan = gI2cScanner.scan();
   gI2cScanner.printToSerial(i2cScan);
+  gSpiBusMutex.lock();
+  digitalWrite(kSdChipSelectPin, HIGH);
   gI2cScanner.drawToDisplay(gDisplay, i2cScan);
+  gSpiBusMutex.unlock();
   delay(DIAGNOSTICS_I2C_SCANNER_SCREEN_HOLD_MS);
 #endif
 
   gEncoder.begin();
   gEncoderButton.begin();
+  const bool sdMountedAtBoot = gSdAppender.begin();
 
   gI2cMutex.lock();
   const bool dacOk = gDacController.begin();
@@ -484,16 +554,23 @@ void setup() {
   if (!adcOk1 || !adcOk2) {
     setStatus("ADC init warning: check ADS1115 wiring");
   }
+  if (!sdMountedAtBoot) {
+    setStatus("SD not mounted: insert/reinsert card");
+  }
 
+  gSpiBusMutex.lock();
+  digitalWrite(kSdChipSelectPin, HIGH);
   drawStaticUi();
   resetDynamicCache();
   drawDynamicUi();
+  gSpiBusMutex.unlock();
 
   gInputThread.start(inputTask);
   gControlThread.start(controlTask);
   gAdcThread.start(adcTask);
   gUiThread.start(uiTask);
   gHeartbeatThread.start(heartbeatTask);
+  gSdLogThread.start(sdLogTask);
 }
 
 void loop() {
