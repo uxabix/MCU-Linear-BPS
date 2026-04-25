@@ -10,6 +10,7 @@
 #include "adc/ADS1115Driver.h"
 #include "adc/AdcSensor.h"
 #include "adc/RP2040AdcDriver.h"
+#include "audio/ActiveBuzzer.h"
 #include "board/BoardDebugLed.h"
 #include "dac/DacChannel.h"
 #include "dac/MCP4725Driver.h"
@@ -32,9 +33,13 @@ display::ST7789Driver gLowLevelDriver(SPI);
 display::DisplayFacade gDisplay(gLowLevelDriver);
 
 constexpr uint8_t kSdChipSelectPin = 22;
+constexpr uint8_t kBuzzerPin = 5;
 
 input::RotaryEncoder gEncoder({2, 3, false, 4});
 input::Button gEncoderButton({4, true, false, 20, 450, 800});
+audio::ActiveBuzzer gBuzzer({.pin = kBuzzerPin, .activeHigh = true});
+constexpr audio::BuzzerPattern kStartupBuzzerPattern{.onMs = 90, .offMs = 110, .repeats = 3};
+constexpr uint16_t kLongPressBeepMs = 80;
 
 constexpr float kDacRefVolts = 3.11F;
 constexpr uint8_t kMcp4725Address1 = 0x60;
@@ -113,6 +118,7 @@ rtos::Mutex gStateMutex;
 rtos::Mutex gSerialMutex;
 rtos::Mutex gInputMutex;
 rtos::Mutex gSpiBusMutex;
+rtos::Mutex gBuzzerMutex;
 
 constexpr uint8_t kSpiOtherCsPins[] = {display::config::kDisplaySettings.pinCs};
 
@@ -122,6 +128,7 @@ rtos::Thread gAdcThread;
 rtos::Thread gUiThread;
 rtos::Thread gHeartbeatThread;
 rtos::Thread gSdLogThread;
+rtos::Thread gBuzzerThread;
 
 storage::SdCardFileAppender gSdAppender({
     .chipSelectPin = kSdChipSelectPin,
@@ -174,6 +181,18 @@ void setStatus(const char *text) {
   gSerialMutex.lock();
   Serial.println(gStatusText);
   gSerialMutex.unlock();
+}
+
+void requestBuzzerBeep(uint16_t durationMs) {
+  gBuzzerMutex.lock();
+  gBuzzer.beep(durationMs);
+  gBuzzerMutex.unlock();
+}
+
+void requestBuzzerPattern(const audio::BuzzerPattern &pattern) {
+  gBuzzerMutex.lock();
+  gBuzzer.playPattern(pattern);
+  gBuzzerMutex.unlock();
 }
 
 void formatCodeWithSelectedDigit(uint16_t code, uint8_t digitsCount,
@@ -428,6 +447,7 @@ void controlTask() {
       gDacController.selectNextChannel();
       gUiDirty = true;
       gStateMutex.unlock();
+      requestBuzzerBeep(kLongPressBeepMs);
       setStatus("Active DAC switched");
     } else if (click) {
       gStateMutex.lock();
@@ -551,6 +571,18 @@ void sdLogTask() {
     rtos::ThisThread::sleep_for(1000ms);
   }
 }
+
+void buzzerTask() {
+  rtos::ThisThread::sleep_for(2000ms);
+  requestBuzzerPattern(kStartupBuzzerPattern);
+
+  for (;;) {
+    gBuzzerMutex.lock();
+    gBuzzer.update();
+    gBuzzerMutex.unlock();
+    rtos::ThisThread::sleep_for(5ms);
+  }
+}
 }  // namespace
 
 void setup() {
@@ -590,6 +622,7 @@ void setup() {
 
   gEncoder.begin();
   gEncoderButton.begin();
+  gBuzzer.begin();
   const bool sdMountedAtBoot = gSdAppender.begin();
 
   gI2cMutex.lock();
@@ -627,6 +660,7 @@ void setup() {
   gUiThread.start(uiTask);
   gHeartbeatThread.start(heartbeatTask);
   gSdLogThread.start(sdLogTask);
+  gBuzzerThread.start(buzzerTask);
 }
 
 void loop() {
