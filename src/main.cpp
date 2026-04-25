@@ -9,6 +9,7 @@
 #include "app/AppUiConfig.h"
 #include "adc/ADS1115Driver.h"
 #include "adc/AdcSensor.h"
+#include "adc/RP2040AdcDriver.h"
 #include "board/BoardDebugLed.h"
 #include "dac/DacChannel.h"
 #include "dac/MCP4725Driver.h"
@@ -68,6 +69,22 @@ adc::AdcSensor gVoltageSensor2(gAdcDriver2, {.name = "ADS-DIFF23",
                                              .negativeChannel = 3,
                                              .divider = {.topOhms = 47000.0F, .bottomOhms = 15000.0F}});
 
+adc::RP2040AdcDriver gRp2040AdcDriver({.referenceVoltage = 3.3F});
+adc::AdcSensor gThermistorSensor(gRp2040AdcDriver, {.name = "RP2040-TH0",
+                                                    .type = adc::SensorType::Temperature,
+                                                    .mode = adc::AdcMeasurementMode::SingleEnded,
+                                                    .positiveChannel = 0,
+                                                    .thermistor =
+                                                        {
+                                                            .seriesResistorOhms = 10000.0F,
+                                                            .nominalResistanceOhms = 10000.0F,
+                                                            .nominalTemperatureC = 25.0F,
+                                                            .beta = 3950.0F,
+                                                            .referenceVoltage = 3.3F,
+                                                            .thermistorToGround = true,
+                                                        },
+                                                    .temperatureUnit = adc::TemperatureUnit::Celsius});
+
 bool gUiDirty = true;
 bool gUiStaticDrawn = false;
 char gStatusText[64] = "System init...";
@@ -88,6 +105,7 @@ CachedLine gAdcLine2{{0}, 0, false};
 
 adc::SensorReading gReading1{};
 adc::SensorReading gReading2{};
+adc::SensorReading gReadingThermistor{};
 constexpr uint32_t kAdcReadPeriodMs = 250;
 
 rtos::Mutex gI2cMutex;
@@ -312,11 +330,25 @@ void drawDynamicUi() {
 
   if (gReading2.ok) {
     const uint32_t milliVolts = static_cast<uint32_t>(gReading2.value * 1000.0F + 0.5F);
-    std::snprintf(adcLine2, sizeof(adcLine2), "%s AIN2-AIN3 G=4.096 DIV=47k/15k: %lumV",
-                  gReading2.name, static_cast<unsigned long>(milliVolts));
+    if (gReadingThermistor.ok) {
+      std::snprintf(adcLine2, sizeof(adcLine2),
+                    "%s AIN2-AIN3 G=4.096 DIV=47k/15k: %lumV  TH: %.1fC",
+                    gReading2.name, static_cast<unsigned long>(milliVolts), gReadingThermistor.value);
+    } else {
+      std::snprintf(adcLine2, sizeof(adcLine2),
+                    "%s AIN2-AIN3 G=4.096 DIV=47k/15k: %lumV  TH: read error",
+                    gReading2.name, static_cast<unsigned long>(milliVolts));
+    }
   } else {
-    std::snprintf(adcLine2, sizeof(adcLine2), "%s AIN2-AIN3 G=4.096 DIV=47k/15k: read error",
-                  gVoltageSensor2.config().name);
+    if (gReadingThermistor.ok) {
+      std::snprintf(adcLine2, sizeof(adcLine2),
+                    "%s AIN2-AIN3 G=4.096 DIV=47k/15k: read error  TH: %.1fC",
+                    gVoltageSensor2.config().name, gReadingThermistor.value);
+    } else {
+      std::snprintf(adcLine2, sizeof(adcLine2),
+                    "%s AIN2-AIN3 G=4.096 DIV=47k/15k: read error  TH: read error",
+                    gVoltageSensor2.config().name);
+    }
   }
 
 #if APP_UI_ENABLE_DIRTY_LINE_REDRAW
@@ -417,15 +449,17 @@ void adcTask() {
     const adc::SensorReading reading1 = gVoltageSensor1.read();
     const adc::SensorReading reading2 = gVoltageSensor2.read();
     gI2cMutex.unlock();
+    const adc::SensorReading thermistorReading = gThermistorSensor.read();
 
     gStateMutex.lock();
     gReading1 = reading1;
     gReading2 = reading2;
+    gReadingThermistor = thermistorReading;
     gUiDirty = true;
     gStateMutex.unlock();
 
     gSerialMutex.lock();
-    if (reading1.ok && reading2.ok) {
+    if (reading1.ok && reading2.ok && thermistorReading.ok) {
       const uint32_t mv1 = static_cast<uint32_t>(reading1.value * 1000.0F + 0.5F);
       const uint32_t mv2 = static_cast<uint32_t>(reading2.value * 1000.0F + 0.5F);
       Serial.print("[ADC] ");
@@ -436,9 +470,29 @@ void adcTask() {
       Serial.print(reading2.name);
       Serial.print(": ");
       Serial.print(static_cast<unsigned long>(mv2));
-      Serial.println("mV");
+      Serial.print("mV, ");
+      Serial.print(thermistorReading.name);
+      Serial.print(": ");
+      Serial.print(thermistorReading.value, 1);
+      Serial.println("C");
     } else {
-      Serial.println("[ADC] read error");
+      Serial.print("[ADC] read error");
+      if (!reading1.ok) {
+        Serial.print(" [");
+        Serial.print(gVoltageSensor1.config().name);
+        Serial.print("]");
+      }
+      if (!reading2.ok) {
+        Serial.print(" [");
+        Serial.print(gVoltageSensor2.config().name);
+        Serial.print("]");
+      }
+      if (!thermistorReading.ok) {
+        Serial.print(" [");
+        Serial.print(gThermistorSensor.config().name);
+        Serial.print("]");
+      }
+      Serial.println();
     }
     gSerialMutex.unlock();
   }
@@ -545,14 +599,16 @@ void setup() {
   gReading1 = gVoltageSensor1.read();
   gReading2 = gVoltageSensor2.read();
   gI2cMutex.unlock();
+  const bool adcOkThermistor = gThermistorSensor.begin();
+  gReadingThermistor = gThermistorSensor.read();
 
   if (!dacOk) {
     setStatus("DAC init error: check I2C and addr");
   } else {
     setStatus("Ready: rotate encoder to change DAC");
   }
-  if (!adcOk1 || !adcOk2) {
-    setStatus("ADC init warning: check ADS1115 wiring");
+  if (!adcOk1 || !adcOk2 || !adcOkThermistor) {
+    setStatus("ADC init warning: check ADS1115/RP2040 ADC");
   }
   if (!sdMountedAtBoot) {
     setStatus("SD not mounted: insert/reinsert card");
